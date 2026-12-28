@@ -1,0 +1,27 @@
+# Build work folder and output
+/.build/
+/out/
+__pycache__/
+*.pyc
+
+# Generated files. Icons and libraries contain Windows artwork and must not be committed.
+*.ico
+*.dll
+*.exe
+*.res
+*.mun
+recent.txt
+
+# Local and private files
+.env*
+*.pem
+*.key
+*.pfx
+*.log
+desktop.ini
+Thumbs.db
+.vs/
+.vscode/
+.idea/
+.claude/
+CLAUDE.local.md

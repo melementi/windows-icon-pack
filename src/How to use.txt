@@ -1,0 +1,21 @@
+Change a folder:    right-click > Properties > Customize > Change Icon > Browse
+Change a shortcut:  right-click > Properties > Change Icon > Browse
+
+Pick a .dll in the Libraries folder to see a whole set as a grid,
+or pick a single .ico from the numbered folders.
+Keep "Icon Pack" where it is: moving or renaming it breaks icons already applied.
+
+Symbols and 3D icons: Microsoft Fluent UI System Icons and Fluent Emoji (MIT license).
+Folder art and "Windows Native" icons are extracted from this PC's Windows, for personal use.
+
+Folder color menu: right-click a folder > Show more options > Folder color
+(or Shift + right-click). Symbol folders from this pack keep their symbol.
+Remove the menu:  "Folder color menu\FolderColor.exe" uninstall
+
+Change icon: right-click a folder or shortcut > Show more options > Change icon...
+(the "uninstall" command above removes this entry too).
+
+The Change icon window: search all icons, pick a category on the left, double-click to apply.
+"Default icon" removes a custom icon; "Browse..." opens any .ico, .dll or .exe.
+
+"Reset to default" and "Default icon" restore the icon a folder had before this pack changed it.
