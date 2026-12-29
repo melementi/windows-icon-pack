@@ -26,7 +26,7 @@ You need 64-bit Windows 11, [Git](https://git-scm.com) and [Python 3](https://ww
 The C# compiler is part of Windows.
 
 ```powershell
-git clone <this repository>
+git clone https://github.com/melementi/windows-icon-pack
 cd windows-icon-pack
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Output "$HOME\Documents\Icon Pack"
 ```
