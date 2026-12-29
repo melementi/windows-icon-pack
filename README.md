@@ -22,7 +22,7 @@ included: the build script reads them from your own copy of Windows.
 
 ## Build
 
-You need 64-bit Windows 11, [Git](https://git-scm.com) and [Python 3](https://www.python.org) in `PATH`.
+You need 64-bit Windows 11, [Git](https://git-scm.com) and [Python 3.11+](https://www.python.org) in `PATH`.
 The C# compiler is part of Windows.
 
 ```powershell
@@ -40,14 +40,14 @@ menu and any icons you already applied.
 & "$HOME\Documents\Icon Pack\Folder color menu\FolderColor.exe" install
 ```
 
-Right-click a folder or shortcut, then **Show more options**. Folder color appears on folders only.
+Right-click a folder or shortcut, then **Show more options** (or use **Shift + right-click** to open that menu directly). Folder color appears on folders only.
 
 To remove both entries, run the same command with `uninstall`. Icons you applied stay in place.
 
 ## Good to know
 
-- **Reset to default** and **Default icon** restore the icon a folder had before the pack changed it. That icon is
-  kept in the folder's `desktop.ini`.
+- **Reset to default** and **Default icon** restore the icon a folder or shortcut had before the pack changed it.
+  Folder originals are kept in `desktop.ini`; shortcut originals are kept in `Folder color menu\shortcut-originals.txt`.
 - Menu entries are stored for the current user only, under `HKCU\Software\Classes`.
 - Recently used icons are stored in `Folder color menu\recent.txt` inside the pack. The tool makes no network requests.
 

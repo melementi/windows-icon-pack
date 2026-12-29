@@ -11,6 +11,7 @@ __pycache__/
 *.res
 *.mun
 recent.txt
+shortcut-originals.txt
 
 # Local and private files
 .env*
@@ -24,4 +25,8 @@ Thumbs.db
 .vscode/
 .idea/
 .claude/
-CLAUDE.local.md
+
+# Markdown is local unless it is listed here
+*.md
+!/README.md
+!/THIRD-PARTY-NOTICES.md

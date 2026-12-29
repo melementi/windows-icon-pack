@@ -12,18 +12,45 @@
 param([string]$Output = (Join-Path $PSScriptRoot 'out\Icon Pack'))
 
 $ErrorActionPreference = 'Stop'
-$Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
+$Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output).TrimEnd('\', '/')
+if (-not $Output -or $Output -match '^[A-Za-z]:$') { throw "Output path must be a folder, not a drive root: $Output" }
+$parent = Split-Path -Parent $Output
+$leaf = Split-Path -Leaf $Output
+if (-not $parent -or -not $leaf) { throw "Output path must have a valid parent folder (not a drive or UNC root): $Output" }
 if (Test-Path -LiteralPath $Output) { throw "Output folder already exists: $Output" }
 
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-if (-not (Test-Path $csc)) { throw "C# compiler not found: $csc" }
-foreach ($tool in 'git', 'python') {
-    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool is required and was not found in PATH." }
+if (-not (Test-Path -LiteralPath $csc)) { throw "C# compiler not found: $csc" }
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'git is required and was not found in PATH.' }
+if (-not (Get-Command python -ErrorAction SilentlyContinue)) { throw 'Python 3.11+ is required and was not found in PATH.' }
+
+# Run python to verify version 3.11+ and catch the Windows Microsoft Store placeholder alias.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    $pyVer = (& python -c "import sys; print('%d.%d' % sys.version_info[:2]); sys.exit(0 if sys.version_info >= (3, 11) else 1)" 2>$null) | Select-Object -First 1
+    $pyExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+if ($pyExit -ne 0 -or -not $pyVer) {
+    if ($pyVer) { throw "Python 3.11+ is required (found Python $pyVer)." }
+    throw 'Python 3.11+ is required (python failed to run; if this is the Microsoft Store alias, install Python 3.11+ from python.org).'
 }
 
 function Invoke-Tool([string]$Exe, [string[]]$Arguments) {
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Exe failed with exit code $LASTEXITCODE" }
+}
+
+function Get-StringSha256([string]$Text) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+        return ([System.BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
 }
 
 $work = Join-Path $PSScriptRoot '.build'
@@ -32,14 +59,38 @@ $src = Join-Path $PSScriptRoot 'src'
 # Only the needed files of one commit are downloaded.
 function Get-Source([string]$Name, [string]$Url, [string]$Commit, [string[]]$Patterns) {
     $dir = Join-Path $work "dl\$Name"
-    if (-not (Test-Path (Join-Path $dir '.git'))) {
+    $gitDir = Join-Path $dir '.git'
+    if (-not (Test-Path -LiteralPath $gitDir)) {
         Invoke-Tool git @('init', '-q', $dir)
         Invoke-Tool git @('-C', $dir, 'remote', 'add', 'origin', $Url)
+    } else {
+        Invoke-Tool git @('-C', $dir, 'remote', 'set-url', 'origin', $Url)
     }
     Invoke-Tool git @('-C', $dir, 'config', 'core.longpaths', 'true')
+    Invoke-Tool git @('-C', $dir, 'config', 'core.symlinks', 'false')
+
+    $patternHash = Get-StringSha256 ($Patterns -join "`n")
+    $hashFile = Join-Path $gitDir 'wip-sparse-hash'
+    $savedHash = if (Test-Path -LiteralPath $hashFile) { ([System.IO.File]::ReadAllText($hashFile)).Trim() } else { '' }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $head = (& git -C $dir rev-parse HEAD 2>$null | Select-Object -First 1)
+        $headExit = $LASTEXITCODE
+        $status = if ($headExit -eq 0 -and $head -eq $Commit) { & git -C $dir status --porcelain 2>$null } else { $null }
+        $statusExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $hasFiles = [bool](Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne '.git' } | Select-Object -First 1)
+    if ($headExit -eq 0 -and $head -eq $Commit -and $statusExit -eq 0 -and -not $status -and $hasFiles -and $savedHash -eq $patternHash) {
+        return
+    }
+
     Invoke-Tool git (@('-C', $dir, 'sparse-checkout', 'set', '--no-cone') + $Patterns)
     Invoke-Tool git @('-C', $dir, 'fetch', '-q', '--depth', '1', '--filter=blob:none', 'origin', $Commit)
-    Invoke-Tool git @('-C', $dir, '-c', 'advice.detachedHead=false', 'checkout', '-q', '--force', $Commit)
+    Invoke-Tool git @('-C', $dir, '-c', 'core.symlinks=false', '-c', 'advice.detachedHead=false', 'checkout', '-q', '--force', $Commit)
+    [System.IO.File]::WriteAllText($hashFile, $patternHash)
 }
 
 Write-Host 'Downloading icon sources...'
@@ -49,22 +100,45 @@ Get-Source 'sys' 'https://github.com/microsoft/fluentui-system-icons.git' 'acc9f
     @('/assets/*/SVG/*_48_filled.svg', '/assets/*/SVG/*_24_filled.svg')
 
 Write-Host 'Preparing Python packages...'
-$python = Join-Path $work 'venv\Scripts\python.exe'
-if (-not (Test-Path $python)) { Invoke-Tool python @('-m', 'venv', (Join-Path $work 'venv')) }
-Invoke-Tool $python @('-m', 'pip', 'install', '-q', '--disable-pip-version-check', '-r', (Join-Path $PSScriptRoot 'requirements.txt'))
+$venvDir = Join-Path $work 'venv'
+$python = Join-Path $venvDir 'Scripts\python.exe'
+$reqFile = Join-Path $PSScriptRoot 'requirements.txt'
+$reqHashFile = Join-Path $venvDir '.req-hash'
+$reqHash = (Get-FileHash -LiteralPath $reqFile -Algorithm SHA256).Hash.ToLowerInvariant()
+if (-not (Test-Path -LiteralPath $python)) { Invoke-Tool python @('-m', 'venv', $venvDir) }
+$savedReqHash = if (Test-Path -LiteralPath $reqHashFile) { ([System.IO.File]::ReadAllText($reqHashFile)).Trim() } else { '' }
+if ($savedReqHash -ne $reqHash) {
+    Invoke-Tool $python @('-m', 'pip', 'install', '-q', '--disable-pip-version-check', '-r', $reqFile)
+    [System.IO.File]::WriteAllText($reqHashFile, $reqHash)
+}
 
-Write-Host 'Generating icons (this takes a few minutes)...'
-Invoke-Tool $python @((Join-Path $src 'build_icons.py'), $work, $Output)
+# Build into a sibling temp folder on the same drive and rename atomically on success.
+if (-not (Test-Path -LiteralPath $parent)) { [void][System.IO.Directory]::CreateDirectory($parent) }
+$staging = Join-Path $parent ('.{0}.tmp-{1}' -f $leaf, [Guid]::NewGuid().ToString('N').Substring(0, 8))
 
-Write-Host 'Compiling FolderColor.exe...'
+try {
+    Write-Host 'Generating icons (this takes a few minutes)...'
+    Invoke-Tool $python @((Join-Path $src 'build_icons.py'), $work, $staging)
+
+    Write-Host 'Compiling FolderColor.exe...'
+    $stagingMenu = Join-Path $staging 'Folder color menu'
+    [void][System.IO.Directory]::CreateDirectory($stagingMenu)
+    Invoke-Tool $csc @('-nologo', '-optimize+', '-warn:4', '-target:winexe', "-out:$stagingMenu\FolderColor.exe",
+        '-r:System.Windows.Forms.dll', '-r:System.Drawing.dll', '-r:System.Core.dll',
+        "$src\FolderColor.cs", "$src\IconPicker.cs")
+
+    Copy-Item -LiteralPath (Join-Path $src 'How to use.txt'), (Join-Path $PSScriptRoot 'LICENSE'), (Join-Path $PSScriptRoot 'THIRD-PARTY-NOTICES.md') -Destination $staging
+
+    if (Test-Path -LiteralPath $Output) { throw "Output folder already exists: $Output" }
+    Move-Item -LiteralPath $staging -Destination $Output
+} catch {
+    if (Test-Path -LiteralPath $staging) {
+        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    throw
+}
+
 $menu = Join-Path $Output 'Folder color menu'
-New-Item -ItemType Directory -Path $menu | Out-Null
-Invoke-Tool $csc @('-nologo', '-target:winexe', "-out:$menu\FolderColor.exe",
-    '-r:System.Windows.Forms.dll', '-r:System.Drawing.dll', '-r:System.Core.dll', '-r:Microsoft.CSharp.dll',
-    "$src\FolderColor.cs", "$src\IconPicker.cs")
-
-Copy-Item -LiteralPath (Join-Path $src 'How to use.txt'), (Join-Path $PSScriptRoot 'LICENSE'), (Join-Path $PSScriptRoot 'THIRD-PARTY-NOTICES.md') -Destination $Output
-
 Write-Host "Done: $Output"
 Write-Host 'To add the right-click menu, run:'
 Write-Host "  & '$menu\FolderColor.exe' install"

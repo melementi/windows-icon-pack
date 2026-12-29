@@ -13,9 +13,12 @@ Folder color menu: right-click a folder > Show more options > Folder color
 Remove the menu:  "Folder color menu\FolderColor.exe" uninstall
 
 Change icon: right-click a folder or shortcut > Show more options > Change icon...
-(the "uninstall" command above removes this entry too).
+(or Shift + right-click; the "uninstall" command above removes this entry too).
 
-The Change icon window: search all icons, pick a category on the left, double-click to apply.
+The Change icon window: search all icons (Ctrl+F), pick a category on the left, double-click or press Enter to apply.
+Tile size: use S / M / L buttons, Ctrl++ / Ctrl+- / Ctrl+0, or Ctrl+MouseWheel.
+Clear history: right-click "Recently used" > "Clear recently used" (or click "Clear recent").
 "Default icon" removes a custom icon; "Browse..." opens any .ico, .dll or .exe.
 
-"Reset to default" and "Default icon" restore the icon a folder had before this pack changed it.
+"Reset to default" and "Default icon" restore the icon a folder or shortcut had before this pack changed it
+(folder originals are kept in desktop.ini; shortcut originals in "Folder color menu\shortcut-originals.txt").
