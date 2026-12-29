@@ -81,12 +81,17 @@ static class FolderColor
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool WritePrivateProfileString(string section, string key, string value, string file);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern uint GetFileAttributes(string lpFileName);
+
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     static extern void SHChangeNotify(int eventId, uint flags, string item1, IntPtr item2);
 
+    const uint InvalidFileAttributes = 0xFFFFFFFFu;
     static readonly string Pack = ResolvePack();
     static readonly string PackPrefix = Pack + "\\";
     static readonly char[] PathSeps = { '\\', '/' };
+    static readonly char[] LineSeps = { '\r', '\n' };
     static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
 
     static string ShortcutOriginalsFile
@@ -298,35 +303,79 @@ static class FolderColor
     static void Apply(string color, string folder)
     {
         string fullFolder = NormalizePath(folder);
-        if (!Directory.Exists(fullFolder)) throw new DirectoryNotFoundException("Folder not found: " + fullFolder);
+        FileAttributes folderAttrs;
+        if (!TryGetFileAttributes(fullFolder, out folderAttrs) || (folderAttrs & FileAttributes.Directory) == 0)
+            throw new DirectoryNotFoundException("Folder not found: " + fullFolder);
         string ini = Path.Combine(fullFolder, "desktop.ini");
-        bool iniExists = File.Exists(ini);
-        if (iniExists) EnsureNotReparsePoint(ini);
+        FileAttributes iniAttrs;
+        bool iniExists = TryGetIniAttributes(ini, out iniAttrs);
 
         string icon = null; int index = 0;
-        string cachedResource = null;
+        string cachedCurrent = null;
         if (color != "reset")
         {
             if (Array.IndexOf(Colors, color) < 0) throw new ArgumentException("Unknown color: " + color);
             icon = Plain(color);
+            bool keptSymbol = false;
             if (iniExists)
             {
-                cachedResource = Read(ini, ".ShellClassInfo", "IconResource");
-                KeepSymbol(cachedResource, color, ref icon, ref index);
+                cachedCurrent = CurrentIcon(ini);
+                keptSymbol = KeepSymbol(cachedCurrent, color, ref icon, ref index);
             }
-            if (!File.Exists(icon)) throw new FileNotFoundException("Icon not found: " + icon);
+            if (!keptSymbol && !File.Exists(icon)) throw new FileNotFoundException("Icon not found: " + icon);
         }
-        SetFolderIconCore(fullFolder, icon, index, iniExists, cachedResource);
+        SetFolderIconCore(fullFolder, ini, icon, index, iniExists, iniAttrs, cachedCurrent);
     }
 
     // The icon a folder had before the pack first touched it (Documents, Pictures and so on have their own)
     // is kept in desktop.ini, so "reset" can put it back.
     const string Section = "IconPack", OriginalKey = "Original", Missing = "?";
 
-    static void EnsureNotReparsePoint(string ini)
+    static bool TryGetFileAttributes(string path, out FileAttributes attrs)
     {
-        if ((File.GetAttributes(ini) & FileAttributes.ReparsePoint) != 0)
-            throw new IOException("Refusing to modify symlink or reparse point: " + ini);
+        if (string.IsNullOrEmpty(path))
+        {
+            attrs = (FileAttributes)0;
+            return false;
+        }
+        uint raw = GetFileAttributes(path);
+        if (raw == InvalidFileAttributes)
+        {
+            attrs = (FileAttributes)0;
+            return false;
+        }
+        attrs = (FileAttributes)raw;
+        return true;
+    }
+
+    static void EnsureNotReparsePoint(string path, FileAttributes attrs)
+    {
+        if ((attrs & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Refusing to modify symlink or reparse point: " + path);
+    }
+
+    static bool TryGetIniAttributes(string ini, out FileAttributes attrs)
+    {
+        if (!TryGetFileAttributes(ini, out attrs)) return false;
+        EnsureNotReparsePoint(ini, attrs);
+        return (attrs & FileAttributes.Directory) == 0;
+    }
+
+    static FileAttributes WithoutReadOnly(FileAttributes attrs)
+    {
+        FileAttributes stripped = attrs & ~FileAttributes.ReadOnly;
+        return stripped == 0 ? FileAttributes.Normal : stripped;
+    }
+
+    static string DecodeIniBytes(byte[] bytes)
+    {
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+            return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+        return Encoding.Default.GetString(bytes);
     }
 
     static string Read(string ini, string section, string key)
@@ -347,9 +396,9 @@ static class FolderColor
             throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 
-    static string CurrentIcon(string ini, string cachedResource)
+    static string CurrentIcon(string ini)
     {
-        string resource = cachedResource != null ? cachedResource : Read(ini, ".ShellClassInfo", "IconResource");
+        string resource = Read(ini, ".ShellClassInfo", "IconResource");
         if (resource != Missing) return resource;
         string file = Read(ini, ".ShellClassInfo", "IconFile");
         if (file == Missing) return "";
@@ -358,63 +407,110 @@ static class FolderColor
     }
 
     // desktop.ini is written in the system code page unless it is already UTF-16 LE.
-    static void MakeUnicode(string ini)
+    static FileAttributes MakeUnicode(string ini, bool iniExists, FileAttributes iniAttrs, bool clearReadOnly = false)
     {
-        var attributes = FileAttributes.Hidden | FileAttributes.System;
+        FileAttributes attributes = FileAttributes.Hidden | FileAttributes.System;
         string text = "[.ShellClassInfo]\r\n";
-        bool existed = File.Exists(ini);
-        if (existed)
+        if (iniExists)
         {
-            EnsureNotReparsePoint(ini);
+            EnsureNotReparsePoint(ini, iniAttrs);
+            attributes = iniAttrs;
             byte[] bytes = File.ReadAllBytes(ini);
-            if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) return;
-            if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
-                text = Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
-            else if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
-                text = Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
-            else
-                text = Encoding.Default.GetString(bytes);
-            attributes = File.GetAttributes(ini);
+            if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            {
+                if (clearReadOnly && (attributes & FileAttributes.ReadOnly) != 0)
+                {
+                    FileAttributes cleared = WithoutReadOnly(attributes);
+                    File.SetAttributes(ini, cleared);
+                    return cleared;
+                }
+                return attributes;
+            }
+            text = DecodeIniBytes(bytes);
         }
+        FileAttributes targetAttributes = clearReadOnly ? WithoutReadOnly(attributes) : attributes;
         string dir = Path.GetDirectoryName(ini);
         string tmp = Path.Combine(dir, "desktop.ini." + Guid.NewGuid().ToString("N") + ".tmp");
+        bool replaced = false;
+        bool clearedOriginalAttrs = false;
         try
         {
             File.WriteAllText(tmp, text, Encoding.Unicode);
-            if (existed)
+            if (iniExists)
             {
                 File.SetAttributes(ini, FileAttributes.Normal);
+                clearedOriginalAttrs = true;
                 File.Replace(tmp, ini, null, true);
             }
             else
             {
                 File.Move(tmp, ini);
             }
+            replaced = true;
         }
         finally
         {
-            try { if (File.Exists(tmp)) File.Delete(tmp); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-            if (File.Exists(ini)) File.SetAttributes(ini, attributes);
+            if (!replaced)
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            if (replaced)
+            {
+                File.SetAttributes(ini, targetAttributes);
+            }
+            else if (clearedOriginalAttrs)
+            {
+                try { File.SetAttributes(ini, attributes); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
+        return targetAttributes;
+    }
+
+    static void CleanupEmptyDesktopIni(string folder, string ini)
+    {
+        FileAttributes iniAttrs;
+        if (TryGetIniAttributes(ini, out iniAttrs))
+        {
+            string text = DecodeIniBytes(File.ReadAllBytes(ini));
+            string[] lines = text.Split(LineSeps, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string trimmed = lines[i].Trim();
+                if (trimmed.Length == 0) continue;
+                if (trimmed.Equals("[.ShellClassInfo]", StringComparison.OrdinalIgnoreCase)) continue;
+                return;
+            }
+
+            File.SetAttributes(ini, FileAttributes.Normal);
+            File.Delete(ini);
+        }
+
+        FileAttributes dirAttrs;
+        if (TryGetFileAttributes(folder, out dirAttrs) && (dirAttrs & FileAttributes.ReadOnly) != 0)
+            File.SetAttributes(folder, dirAttrs & ~FileAttributes.ReadOnly);
+
+        SHChangeNotify(0x2000, 0x5, folder, IntPtr.Zero);   // SHCNE_UPDATEITEM, SHCNF_PATHW
     }
 
     static void SetFolderIcon(string folder, string icon, int index)
     {
         string ini = Path.Combine(folder, "desktop.ini");
-        bool iniExists = File.Exists(ini);
-        if (iniExists) EnsureNotReparsePoint(ini);
-        SetFolderIconCore(folder, icon, index, iniExists, null);
+        FileAttributes iniAttrs;
+        bool iniExists = TryGetIniAttributes(ini, out iniAttrs);
+        SetFolderIconCore(folder, ini, icon, index, iniExists, iniAttrs, null);
     }
 
-    static void SetFolderIconCore(string folder, string icon, int index, bool iniExists, string cachedResource)
+    static void SetFolderIconCore(string folder, string ini, string icon, int index, bool iniExists, FileAttributes iniAttrs, string cachedCurrent)
     {
         ValidateIconPath(icon);
-        string ini = Path.Combine(folder, "desktop.ini");
-        string saved = iniExists ? Read(ini, Section, OriginalKey) : Missing;
         if (icon == null)
         {
+            if (!iniExists) return;
+            string saved = Read(ini, Section, OriginalKey);
             string restoredFile;
             int restoredIndex;
             if (saved != Missing && TryParseIconSpec(saved, out restoredFile, out restoredIndex))
@@ -423,40 +519,39 @@ static class FolderColor
                 icon = restoredFile;
                 index = restoredIndex;
                 if (HasNonAscii(icon))
-                {
-                    MakeUnicode(ini);
-                    iniExists = true;
-                }
+                    iniAttrs = MakeUnicode(ini, true, iniAttrs, true);
             }
-            Write(folder, icon, index, iniExists);
-            if (saved != Missing && File.Exists(ini)) WriteIni(Section, null, null, ini);
+            Write(folder, ini, icon, index, true, iniAttrs);
+            FileAttributes postAttrs;
+            if (saved != Missing && TryGetIniAttributes(ini, out postAttrs))
+                WriteIni(Section, null, null, ini);
+            if (icon == null)
+                CleanupEmptyDesktopIni(folder, ini);
             return;
         }
 
-        string current = iniExists ? CurrentIcon(ini, cachedResource) : "";
-        if (saved != Missing || current.StartsWith(PackPrefix, StringComparison.OrdinalIgnoreCase)) current = null;
+        string savedOriginal = iniExists ? Read(ini, Section, OriginalKey) : Missing;
+        string current = iniExists ? (cachedCurrent != null ? cachedCurrent : CurrentIcon(ini)) : "";
+        if (savedOriginal != Missing || current.StartsWith(PackPrefix, StringComparison.OrdinalIgnoreCase)) current = null;
         if (HasNonAscii(icon) || HasNonAscii(current))
         {
-            MakeUnicode(ini);
+            iniAttrs = MakeUnicode(ini, iniExists, iniAttrs, true);
             iniExists = true;
         }
-        Write(folder, icon, index, iniExists);
+        Write(folder, ini, icon, index, iniExists, iniAttrs);
         if (current != null) WriteIni(Section, OriginalKey, current, ini);
     }
 
-    static void Write(string folder, string icon, int index, bool iniExists)
+    static void Write(string folder, string ini, string icon, int index, bool iniExists, FileAttributes iniAttrs)
     {
         var s = new Settings { dwMask = 0x10, pszIconFile = icon, iIconIndex = index };
         s.dwSize = (uint)Marshal.SizeOf(typeof(Settings));
         // A read-only desktop.ini makes the call report success without writing.
         if (iniExists)
         {
-            string ini = Path.Combine(folder, "desktop.ini");
-            FileAttributes attrs = File.GetAttributes(ini);
-            if ((attrs & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("Refusing to modify symlink or reparse point: " + ini);
-            if ((attrs & FileAttributes.ReadOnly) != 0)
-                File.SetAttributes(ini, attrs & ~FileAttributes.ReadOnly);
+            EnsureNotReparsePoint(ini, iniAttrs);
+            if ((iniAttrs & FileAttributes.ReadOnly) != 0)
+                File.SetAttributes(ini, WithoutReadOnly(iniAttrs));
         }
         Marshal.ThrowExceptionForHR(SHGetSetFolderCustomSettings(ref s, folder, 0x2));
     }
@@ -466,8 +561,14 @@ static class FolderColor
     {
         ValidateIconPath(icon);
         string fullTarget = NormalizePath(target);
-        if (Directory.Exists(fullTarget)) { SetFolderIcon(fullTarget, icon, index); return; }
-        if (!File.Exists(fullTarget)) throw new FileNotFoundException("Target not found: " + fullTarget);
+        FileAttributes targetAttrs;
+        if (!TryGetFileAttributes(fullTarget, out targetAttrs))
+            throw new FileNotFoundException("Target not found: " + fullTarget);
+        if ((targetAttrs & FileAttributes.Directory) != 0)
+        {
+            SetFolderIcon(fullTarget, icon, index);
+            return;
+        }
         if (!fullTarget.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Only folders and .lnk shortcuts are supported: " + fullTarget);
         SetShortcutIcon(fullTarget, icon, index);
@@ -651,12 +752,12 @@ static class FolderColor
     }
 
     // A folder that already has a pack symbol keeps it and only changes color.
-    static void KeepSymbol(string resource, string color, ref string icon, ref int index)
+    static bool KeepSymbol(string resource, string color, ref string icon, ref int index)
     {
         string old;
         int oldIndex;
-        if (resource == Missing || !TryParseIconSpec(resource, out old, out oldIndex)) return;
-        if (!old.StartsWith(PackPrefix, StringComparison.OrdinalIgnoreCase)) return;
+        if (string.IsNullOrEmpty(resource) || resource == Missing || !TryParseIconSpec(resource, out old, out oldIndex)) return false;
+        if (!old.StartsWith(PackPrefix, StringComparison.OrdinalIgnoreCase)) return false;
         string rel = old.Substring(PackPrefix.Length);
 
         const string foldersPrefix = @"1 Win11 Folders\";
@@ -672,10 +773,15 @@ static class FolderColor
                     && file.EndsWith(".ico", StringComparison.OrdinalIgnoreCase)
                     && file.IndexOfAny(PathSeps) < 0)
                 {
-                    icon = Path.Combine(PackPrefix, foldersPrefix + color + @"\" + file);
+                    string candidate = Path.Combine(PackPrefix, foldersPrefix + color + @"\" + file);
+                    if (File.Exists(candidate))
+                    {
+                        icon = candidate;
+                        return true;
+                    }
                 }
             }
-            return;
+            return false;
         }
 
         const string libPrefix = @"Libraries\Folders - ";
@@ -683,12 +789,18 @@ static class FolderColor
             && rel.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
         {
             string name = rel.Substring(libPrefix.Length, rel.Length - libPrefix.Length - 4);
-            if (name.Length > 0 && !name.Equals("Plain", StringComparison.OrdinalIgnoreCase) && IsWord(name))
+            if (name.Length > 0 && !name.Equals("Plain colors", StringComparison.OrdinalIgnoreCase) && IsWord(name))
             {
-                icon = Path.Combine(PackPrefix, libPrefix + color + ".dll");
-                index = oldIndex;
+                string candidate = Path.Combine(PackPrefix, libPrefix + color + ".dll");
+                if (File.Exists(candidate))
+                {
+                    icon = candidate;
+                    index = oldIndex;
+                    return true;
+                }
             }
         }
+        return false;
     }
 
     static bool IsWord(string s)

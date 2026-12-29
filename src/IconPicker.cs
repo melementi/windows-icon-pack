@@ -5,9 +5,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
-using System.Linq;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -71,12 +69,35 @@ sealed class Item
     public bool IsExtraColorFolder;
 }
 
-// Fast, leak-free ICO thumbnail decoder. Reads only the ICO header and chosen frame for PNG entries,
-// and uses PrivateExtractIcons with explicit DestroyIcon cleanup for legacy BMP/DIB frames.
+// Fast, leak-free ICO thumbnail decoder. One FileStream open reads the ICO header, directory and chosen
+// frame into a reusable per-thread buffer. PNG frames decode and scale through WIC (no GDI+ locks), with a
+// GDI+ fallback. Uncompressed 32bpp BI_RGB DIB frames decode in safe managed code. Legacy 1/4/8bpp DIBs and
+// 32bpp DIBs without alpha use PrivateExtractIcons with explicit DestroyIcon cleanup.
 static class IconLoader
 {
     const int MaxIconFileBytes = 16 * 1024 * 1024;
     const int MaxPngDimension = 4096;
+    const int InitialReadBytes = 32 * 1024;
+    const int MaxRetainedBufferBytes = 256 * 1024;
+
+    const int FrameNone = 0;
+    const int FramePng = 1;
+    const int FrameOther = 2;
+
+    const int WICDecodeMetadataCacheOnDemand = 0;
+    const int WICBitmapDitherTypeNone = 0;
+    const int WICBitmapPaletteTypeCustom = 0;
+    const int WICBitmapInterpolationModeFant = 3;
+
+    static readonly Guid ClsidWicImagingFactory = new Guid("cacaf262-9370-4615-a13b-9f5539da4c0a");
+    static readonly Guid GuidContainerFormatPng = new Guid("1b7cfaf4-713f-473c-bbcd-6137425faeaf");
+    static readonly Guid GuidWicPixelFormat32bppPBGRA = new Guid("6fddc324-4e03-4bfe-b185-3d77768dc910");
+    static readonly byte[] ZeroBlock = new byte[4096];
+
+    [ThreadStatic] static byte[] tsReadBuffer;
+    [ThreadStatic] static byte[] tsPixelBuffer;
+    [ThreadStatic] static IWICImagingFactory tsWicFactory;
+    [ThreadStatic] static bool tsWicUnavailable;
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern uint PrivateExtractIcons(string lpszFile, int nIconIndex, int cxIcon, int cyIcon,
@@ -86,46 +107,120 @@ static class IconLoader
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool DestroyIcon(IntPtr hIcon);
 
+    // WIC COM interfaces (windowscodecs.dll). Only the vtable slots up to the last used method are declared;
+    // *_Unused placeholders keep the slot order and are never called.
+    [ComImport, Guid("ec5ec8a9-c395-4314-9c77-54d7a935ff70"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IWICImagingFactory
+    {
+        void CreateDecoderFromFilename_Unused();
+        void CreateDecoderFromStream_Unused();
+        void CreateDecoderFromFileHandle_Unused();
+        void CreateComponentInfo_Unused();
+        [PreserveSig] int CreateDecoder([In] ref Guid guidContainerFormat, IntPtr pguidVendor, out IWICBitmapDecoder ppIDecoder);
+        void CreateEncoder_Unused();
+        void CreatePalette_Unused();
+        [PreserveSig] int CreateFormatConverter(out IWICFormatConverter ppIFormatConverter);
+        [PreserveSig] int CreateBitmapScaler(out IWICBitmapScaler ppIBitmapScaler);
+        void CreateBitmapClipper_Unused();
+        void CreateBitmapFlipRotator_Unused();
+        [PreserveSig] int CreateStream(out IWICStream ppIWICStream);
+        void CreateColorContext_Unused();
+        void CreateColorTransformer_Unused();
+        void CreateBitmap_Unused();
+        void CreateBitmapFromSource_Unused();
+        void CreateBitmapFromSourceRect_Unused();
+        [PreserveSig] int CreateBitmapFromMemory(uint uiWidth, uint uiHeight, [In] ref Guid pixelFormat, uint cbStride,
+            uint cbBufferSize, IntPtr pbBuffer, out IWICBitmapSource ppIBitmap);
+    }
+
+    [ComImport, Guid("135FF860-22B7-4ddf-B0F6-218F4F299A43"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IWICStream
+    {
+        void Read_Unused();
+        void Write_Unused();
+        void Seek_Unused();
+        void SetSize_Unused();
+        void CopyTo_Unused();
+        void Commit_Unused();
+        void Revert_Unused();
+        void LockRegion_Unused();
+        void UnlockRegion_Unused();
+        void Stat_Unused();
+        void Clone_Unused();
+        void InitializeFromIStream_Unused();
+        void InitializeFromFilename_Unused();
+        [PreserveSig] int InitializeFromMemory(IntPtr pbBuffer, uint cbBufferSize);
+    }
+
+    [ComImport, Guid("9EDDE9E7-8DEE-47ea-99DF-E6FAF2ED44BF"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IWICBitmapDecoder
+    {
+        void QueryCapability_Unused();
+        [PreserveSig] int Initialize(IWICStream pIStream, int cacheOptions);
+        void GetContainerFormat_Unused();
+        void GetDecoderInfo_Unused();
+        void CopyPalette_Unused();
+        void GetMetadataQueryReader_Unused();
+        void GetPreview_Unused();
+        void GetColorContexts_Unused();
+        void GetThumbnail_Unused();
+        void GetFrameCount_Unused();
+        [PreserveSig] int GetFrame(uint index, out IWICBitmapSource ppIBitmapFrame);
+    }
+
+    [ComImport, Guid("00000120-a8f2-4877-ba0a-fd2b6645fb94"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IWICBitmapSource
+    {
+        [PreserveSig] int GetSize(out uint puiWidth, out uint puiHeight);
+        void GetPixelFormat_Unused();
+        void GetResolution_Unused();
+        void CopyPalette_Unused();
+        [PreserveSig] int CopyPixels(IntPtr prc, uint cbStride, uint cbBufferSize, IntPtr pbBuffer);
+    }
+
+    [ComImport, Guid("00000301-a8f2-4877-ba0a-fd2b6645fb94"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IWICFormatConverter
+    {
+        [PreserveSig] int GetSize(out uint puiWidth, out uint puiHeight);
+        void GetPixelFormat_Unused();
+        void GetResolution_Unused();
+        void CopyPalette_Unused();
+        [PreserveSig] int CopyPixels(IntPtr prc, uint cbStride, uint cbBufferSize, IntPtr pbBuffer);
+        [PreserveSig] int Initialize(IWICBitmapSource pISource, [In] ref Guid dstFormat, int dither, IntPtr pIPalette,
+            double alphaThresholdPercent, int paletteTranslate);
+    }
+
+    [ComImport, Guid("00000302-a8f2-4877-ba0a-fd2b6645fb94"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IWICBitmapScaler
+    {
+        [PreserveSig] int GetSize(out uint puiWidth, out uint puiHeight);
+        void GetPixelFormat_Unused();
+        void GetResolution_Unused();
+        void CopyPalette_Unused();
+        [PreserveSig] int CopyPixels(IntPtr prc, uint cbStride, uint cbBufferSize, IntPtr pbBuffer);
+        [PreserveSig] int Initialize(IWICBitmapSource pISource, uint uiWidth, uint uiHeight, int mode);
+    }
+
     public static Bitmap LoadThumbnail(string file, int targetSize)
     {
         if (string.IsNullOrEmpty(file) || targetSize <= 0) return null;
         try
         {
-            int bestSize = targetSize;
+            byte[] buf;
+            int frameOff, frameLen, bestSize;
+            long fileLen;
             bool rejected;
-            byte[] pngBytes = TryReadBestPngFrame(file, targetSize, out bestSize, out rejected);
+            int kind = ReadBestFrame(file, targetSize, out buf, out frameOff, out frameLen, out bestSize, out fileLen, out rejected);
             if (rejected) return null;
-            if (pngBytes != null)
+            if (kind == FramePng) return DecodePng(buf, frameOff, frameLen, targetSize);
+            if (kind == FrameOther)
             {
-                using (var ms = new MemoryStream(pngBytes, 0, pngBytes.Length, false))
-                using (var src = Image.FromStream(ms, false, false))
-                    return ResizeToPArgb(src, targetSize);
+                Bitmap dib = TryDecodeDib32(buf, frameOff, frameLen, targetSize);
+                if (dib != null) return dib;
             }
 
-            long fileLen = new FileInfo(file).Length;
             if (fileLen <= 0 || fileLen > MaxIconFileBytes) return null;
-
-            // Legacy BMP/DIB frame or non-standard .ico: extract at exact DPI-scaled size via Win32.
-            var hIcons = new IntPtr[1];
-            var iconIds = new uint[1];
-            uint extracted = PrivateExtractIcons(file, 0, targetSize, targetSize, hIcons, iconIds, 1, 0);
-            if (extracted > 0 && extracted != 0xFFFFFFFF && hIcons[0] != IntPtr.Zero)
-            {
-                try
-                {
-                    using (var ic = Icon.FromHandle(hIcons[0]))
-                    using (var raw = ic.ToBitmap())
-                        return ResizeToPArgb(raw, targetSize);
-                }
-                finally
-                {
-                    DestroyIcon(hIcons[0]);
-                }
-            }
-
-            using (var fallback = new Icon(file, bestSize, bestSize))
-            using (var raw = fallback.ToBitmap())
-                return ResizeToPArgb(raw, targetSize);
+            return ExtractWithWin32(file, targetSize, bestSize);
         }
         catch
         {
@@ -133,43 +228,100 @@ static class IconLoader
         }
     }
 
-    static byte[] TryReadBestPngFrame(string file, int want, out int bestSize, out bool rejected)
+    // Releases this thread's cached WIC factory and scratch buffers. Call from worker threads before they exit.
+    public static void ReleaseThreadResources()
     {
+        IWICImagingFactory factory = tsWicFactory;
+        tsWicFactory = null;
+        tsWicUnavailable = false;
+        tsReadBuffer = null;
+        tsPixelBuffer = null;
+        ReleaseCom(factory);
+    }
+
+    static Bitmap ExtractWithWin32(string file, int targetSize, int bestSize)
+    {
+        // Legacy BMP/DIB frame or non-standard .ico: extract at exact DPI-scaled size via Win32.
+        var hIcons = new IntPtr[1];
+        var iconIds = new uint[1];
+        uint extracted = PrivateExtractIcons(file, 0, targetSize, targetSize, hIcons, iconIds, 1, 0);
+        if (extracted > 0 && extracted != 0xFFFFFFFF && hIcons[0] != IntPtr.Zero)
+        {
+            try
+            {
+                using (var ic = Icon.FromHandle(hIcons[0]))
+                using (var raw = ic.ToBitmap())
+                    return ResizeToPArgb(raw, targetSize);
+            }
+            finally
+            {
+                DestroyIcon(hIcons[0]);
+            }
+        }
+
+        using (var fallback = new Icon(file, bestSize, bestSize))
+        using (var raw = fallback.ToBitmap())
+            return ResizeToPArgb(raw, targetSize);
+    }
+
+    // Returns a per-thread scratch buffer of at least 'size' bytes. Buffers above MaxRetainedBufferBytes are
+    // returned to the caller but never cached, so a rare giant icon does not pin memory on the thread.
+    static byte[] RentBuffer(ref byte[] cache, int size)
+    {
+        byte[] b = cache;
+        if (b != null && b.Length >= size) return b;
+        if (size > MaxRetainedBufferBytes) return new byte[size];
+        int cap = 4096;
+        while (cap < size) cap <<= 1;
+        b = new byte[cap];
+        cache = b;
+        return b;
+    }
+
+    // Reads the ICO header, directory and the best frame with a single FileStream open.
+    // Returns FramePng, FrameOther (non-PNG frame) or FrameNone (not a parseable ICO).
+    static int ReadBestFrame(string file, int want, out byte[] buf, out int frameOff, out int frameLen,
+        out int bestSize, out long fileLen, out bool rejected)
+    {
+        buf = null;
+        frameOff = 0;
+        frameLen = 0;
         bestSize = want;
         rejected = false;
-        using (var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096))
+        // bufferSize 1 disables FileStream's internal buffer; reads go straight into our buffer.
+        using (var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1, FileOptions.None))
         {
-            long fileLen = fs.Length;
+            fileLen = fs.Length;
             if (fileLen > MaxIconFileBytes)
             {
                 rejected = true;
-                return null;
+                return FrameNone;
             }
-            if (fileLen < 22) return null;
+            if (fileLen < 22) return FrameNone;
 
-            var header = new byte[6];
-            if (!ReadExact(fs, header, 0, 6)) return null;
-            int reserved = header[0] | (header[1] << 8);
-            int type = header[2] | (header[3] << 8);
-            int count = header[4] | (header[5] << 8);
-            if (reserved != 0 || (type != 1 && type != 2) || count <= 0 || count > 256) return null;
+            int fileBytes = (int)fileLen;
+            int headLen = fileBytes < InitialReadBytes ? fileBytes : InitialReadBytes;
+            byte[] b = RentBuffer(ref tsReadBuffer, headLen);
+            if (!ReadExact(fs, b, 0, headLen)) return FrameNone;
+
+            int reserved = b[0] | (b[1] << 8);
+            int type = b[2] | (b[3] << 8);
+            int count = b[4] | (b[5] << 8);
+            if (reserved != 0 || (type != 1 && type != 2) || count <= 0 || count > 256) return FrameNone;
 
             int dirBytes = count * 16;
-            if (6 + dirBytes > fileLen) return null;
-
-            var dir = new byte[dirBytes];
-            if (!ReadExact(fs, dir, 0, dirBytes)) return null;
+            if (6 + dirBytes > fileLen || 6 + dirBytes > headLen) return FrameNone;
 
             int best = -1;
             int chosenSize = 0;
             int chosenBpp = -1;
             for (int i = 0; i < count; i++)
             {
-                int pos = i * 16;
-                int w = dir[pos] == 0 ? 256 : dir[pos];
-                int h = dir[pos + 1] == 0 ? 256 : dir[pos + 1];
+                int pos = 6 + i * 16;
+                int w = b[pos] == 0 ? 256 : b[pos];
+                int h = b[pos + 1] == 0 ? 256 : b[pos + 1];
                 int size = w > h ? w : h;
-                int bpp = dir[pos + 6] | (dir[pos + 7] << 8);
+                int bpp = b[pos + 6] | (b[pos + 7] << 8);
                 bool better;
                 if (best < 0) better = true;
                 else if (chosenSize < want) better = size > chosenSize || (size == chosenSize && bpp > chosenBpp);
@@ -183,42 +335,71 @@ static class IconLoader
                 }
             }
 
-            if (best < 0) return null;
+            if (best < 0) return FrameNone;
             bestSize = chosenSize;
 
-            int entryPos = best * 16;
-            int length = BitConverter.ToInt32(dir, entryPos + 8);
-            int offset = BitConverter.ToInt32(dir, entryPos + 12);
+            int entryPos = 6 + best * 16;
+            int length = BitConverter.ToInt32(b, entryPos + 8);
+            int offset = BitConverter.ToInt32(b, entryPos + 12);
             if (length < 24 || length > MaxIconFileBytes || offset < 6 + dirBytes || (long)offset + length > fileLen)
-                return null;
+                return FrameNone;
 
-            fs.Position = offset;
-            var buf = new byte[length];
-            if (!ReadExact(fs, buf, 0, length)) return null;
-
-            // PNG magic: 89 50 4E 47
-            if (buf[0] != 0x89 || buf[1] != 0x50 || buf[2] != 0x4E || buf[3] != 0x47)
-                return null;
-
-            // Validate full PNG signature + IHDR chunk header and dimensions before GDI+ decode.
-            if (buf.Length < 24
-                || buf[4] != 0x0D || buf[5] != 0x0A || buf[6] != 0x1A || buf[7] != 0x0A
-                || buf[12] != (byte)'I' || buf[13] != (byte)'H' || buf[14] != (byte)'D' || buf[15] != (byte)'R')
+            int off;
+            if ((long)offset + length <= headLen)
             {
-                rejected = true;
-                return null;
+                // Whole frame already arrived with the first read.
+                off = offset;
+            }
+            else
+            {
+                // Header and directory are parsed; reuse the buffer from index 0 for the frame.
+                byte[] fb = length <= b.Length ? b : RentBuffer(ref tsReadBuffer, length);
+                int have = 0;
+                if (offset < headLen)
+                {
+                    have = headLen - offset;
+                    Array.Copy(b, offset, fb, 0, have);
+                }
+                else if (offset > headLen)
+                {
+                    fs.Position = offset;
+                }
+                if (!ReadExact(fs, fb, have, length - have)) return FrameNone;
+                b = fb;
+                off = 0;
             }
 
-            uint pngW = ((uint)buf[16] << 24) | ((uint)buf[17] << 16) | ((uint)buf[18] << 8) | buf[19];
-            uint pngH = ((uint)buf[20] << 24) | ((uint)buf[21] << 16) | ((uint)buf[22] << 8) | buf[23];
+            buf = b;
+            frameOff = off;
+            frameLen = length;
+
+            // PNG magic: 89 50 4E 47
+            if (b[off] != 0x89 || b[off + 1] != 0x50 || b[off + 2] != 0x4E || b[off + 3] != 0x47)
+                return FrameOther;
+
+            // Validate full PNG signature + IHDR chunk header and dimensions before decoding.
+            if (b[off + 4] != 0x0D || b[off + 5] != 0x0A || b[off + 6] != 0x1A || b[off + 7] != 0x0A
+                || b[off + 12] != (byte)'I' || b[off + 13] != (byte)'H' || b[off + 14] != (byte)'D' || b[off + 15] != (byte)'R')
+            {
+                rejected = true;
+                return FrameNone;
+            }
+
+            uint pngW = ReadUInt32BE(b, off + 16);
+            uint pngH = ReadUInt32BE(b, off + 20);
             if (pngW == 0 || pngH == 0 || pngW > MaxPngDimension || pngH > MaxPngDimension)
             {
                 rejected = true;
-                return null;
+                return FrameNone;
             }
 
-            return buf;
+            return FramePng;
         }
+    }
+
+    static uint ReadUInt32BE(byte[] b, int i)
+    {
+        return ((uint)b[i] << 24) | ((uint)b[i + 1] << 16) | ((uint)b[i + 2] << 8) | b[i + 3];
     }
 
     static bool ReadExact(Stream s, byte[] buf, int offset, int count)
@@ -231,6 +412,333 @@ static class IconLoader
             readTotal += n;
         }
         return true;
+    }
+
+    static Bitmap DecodePng(byte[] buf, int off, int len, int targetSize)
+    {
+        int w = (int)ReadUInt32BE(buf, off + 16);
+        int h = (int)ReadUInt32BE(buf, off + 20);
+        Bitmap bmp = TryWicDecodePng(buf, off, len, w, h, targetSize);
+        if (bmp != null) return bmp;
+
+        using (var ms = new MemoryStream(buf, off, len, false))
+        using (var src = Image.FromStream(ms, false, false))
+            return ResizeToPArgb(src, targetSize);
+    }
+
+    static IWICImagingFactory GetWicFactory()
+    {
+        IWICImagingFactory factory = tsWicFactory;
+        if (factory != null || tsWicUnavailable) return factory;
+        object obj = null;
+        try
+        {
+            Type t = Type.GetTypeFromCLSID(ClsidWicImagingFactory, false);
+            if (t != null) obj = Activator.CreateInstance(t);
+            factory = obj as IWICImagingFactory;
+        }
+        catch
+        {
+            factory = null;
+        }
+        if (factory == null)
+        {
+            if (obj != null && Marshal.IsComObject(obj)) ReleaseCom(obj);
+            tsWicUnavailable = true;
+            return null;
+        }
+        tsWicFactory = factory;
+        return factory;
+    }
+
+    static void ReleaseCom(object o)
+    {
+        if (o != null)
+        {
+            try { Marshal.ReleaseComObject(o); }
+            catch { }
+        }
+    }
+
+    static Bitmap TryWicDecodePng(byte[] buf, int off, int len, int w, int h, int size)
+    {
+        IWICImagingFactory factory = GetWicFactory();
+        if (factory == null) return null;
+
+        GCHandle pin = default(GCHandle);
+        IWICStream stream = null;
+        IWICBitmapDecoder dec = null;
+        IWICBitmapSource frame = null;
+        IWICFormatConverter conv = null;
+        try
+        {
+            pin = GCHandle.Alloc(buf, GCHandleType.Pinned);
+            IntPtr p = IntPtr.Add(pin.AddrOfPinnedObject(), off);
+            if (factory.CreateStream(out stream) < 0 || stream == null) return null;
+            if (stream.InitializeFromMemory(p, (uint)len) < 0) return null;
+
+            Guid png = GuidContainerFormatPng;
+            if (factory.CreateDecoder(ref png, IntPtr.Zero, out dec) < 0 || dec == null) return null;
+            if (dec.Initialize(stream, WICDecodeMetadataCacheOnDemand) < 0) return null;
+            if (dec.GetFrame(0, out frame) < 0 || frame == null) return null;
+
+            uint fw, fh;
+            if (frame.GetSize(out fw, out fh) < 0 || fw != (uint)w || fh != (uint)h) return null;
+
+            if (factory.CreateFormatConverter(out conv) < 0 || conv == null) return null;
+            Guid pbgra = GuidWicPixelFormat32bppPBGRA;
+            if (conv.Initialize(frame, ref pbgra, WICBitmapDitherTypeNone, IntPtr.Zero, 0.0, WICBitmapPaletteTypeCustom) < 0)
+                return null;
+
+            return RenderWic(factory, (IWICBitmapSource)conv, w, h, size);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            ReleaseCom(conv);
+            ReleaseCom(frame);
+            ReleaseCom(dec);
+            ReleaseCom(stream);
+            if (pin.IsAllocated) pin.Free();
+        }
+    }
+
+    // Scales a 32bppPBGRA WIC source into a new size x size PArgb bitmap with the same aspect-ratio
+    // centering as ResizeToPArgb. Returns null on any WIC failure.
+    static Bitmap RenderWic(IWICImagingFactory factory, IWICBitmapSource src, int w, int h, int size)
+    {
+        int dw, dh, dx, dy;
+        FitRect(w, h, size, out dw, out dh, out dx, out dy);
+
+        IWICBitmapScaler scaler = null;
+        Bitmap dst = null;
+        try
+        {
+            IWICBitmapSource output = src;
+            if (dw != w || dh != h)
+            {
+                if (factory.CreateBitmapScaler(out scaler) < 0 || scaler == null) return null;
+                if (scaler.Initialize(src, (uint)dw, (uint)dh, WICBitmapInterpolationModeFant) < 0) return null;
+                output = (IWICBitmapSource)scaler;
+            }
+
+            dst = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+            BitmapData bd = dst.LockBits(new Rectangle(0, 0, size, size), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+            int hr;
+            try
+            {
+                int stride = bd.Stride;
+                if (stride < size * 4) return null;
+                ClearPadding(bd.Scan0, stride, size, dw, dh, dx, dy);
+                IntPtr target = IntPtr.Add(bd.Scan0, dy * stride + dx * 4);
+                uint cb = (uint)((dh - 1) * stride + dw * 4);
+                hr = output.CopyPixels(IntPtr.Zero, (uint)stride, cb, target);
+            }
+            finally
+            {
+                dst.UnlockBits(bd);
+            }
+            if (hr < 0) return null;
+
+            Bitmap result = dst;
+            dst = null;
+            return result;
+        }
+        finally
+        {
+            ReleaseCom(scaler);
+            if (dst != null) dst.Dispose();
+        }
+    }
+
+    // Same destination rectangle math as ResizeToPArgb: fit and center non-square sources.
+    static void FitRect(int w, int h, int size, out int dw, out int dh, out int dx, out int dy)
+    {
+        dw = size;
+        dh = size;
+        dx = 0;
+        dy = 0;
+        if (w > 0 && h > 0 && w != h)
+        {
+            if (w > h)
+            {
+                dh = Math.Max(1, (int)Math.Round(size * (double)h / w));
+                dy = (size - dh) / 2;
+            }
+            else
+            {
+                dw = Math.Max(1, (int)Math.Round(size * (double)w / h));
+                dx = (size - dw) / 2;
+            }
+        }
+    }
+
+    // Zeroes every pixel of the size x size surface outside the (dx, dy, dw, dh) destination rectangle.
+    static void ClearPadding(IntPtr scan0, int stride, int size, int dw, int dh, int dx, int dy)
+    {
+        if (dy > 0) ZeroMemory(scan0, dy * stride);
+        int bottom = size - dy - dh;
+        if (bottom > 0) ZeroMemory(IntPtr.Add(scan0, (dy + dh) * stride), bottom * stride);
+        int right = size - dx - dw;
+        if (dx > 0 || right > 0)
+        {
+            for (int y = dy; y < dy + dh; y++)
+            {
+                IntPtr row = IntPtr.Add(scan0, y * stride);
+                if (dx > 0) ZeroMemory(row, dx * 4);
+                if (right > 0) ZeroMemory(IntPtr.Add(row, (dx + dw) * 4), right * 4);
+            }
+        }
+    }
+
+    static void ZeroMemory(IntPtr p, int bytes)
+    {
+        while (bytes > 0)
+        {
+            int n = bytes < ZeroBlock.Length ? bytes : ZeroBlock.Length;
+            Marshal.Copy(ZeroBlock, 0, p, n);
+            p = IntPtr.Add(p, n);
+            bytes -= n;
+        }
+    }
+
+    // Decodes an uncompressed 32bpp BI_RGB icon DIB (bottom-up BGRA + AND mask) to top-down PBGRA.
+    // Returns null when the frame is not such a DIB, or when every alpha byte is zero (legacy icons that keep
+    // transparency only in the AND mask), so the caller falls back to PrivateExtractIcons.
+    static Bitmap TryDecodeDib32(byte[] buf, int off, int len, int size)
+    {
+        if (len < 40) return null;
+        int biSize = BitConverter.ToInt32(buf, off);
+        int w = BitConverter.ToInt32(buf, off + 4);
+        int h2 = BitConverter.ToInt32(buf, off + 8);
+        int planes = buf[off + 12] | (buf[off + 13] << 8);
+        int bpp = buf[off + 14] | (buf[off + 15] << 8);
+        int compression = BitConverter.ToInt32(buf, off + 16);
+        int clrUsed = BitConverter.ToInt32(buf, off + 32);
+        if (biSize < 40 || biSize > len || planes != 1 || bpp != 32 || compression != 0 || clrUsed != 0) return null;
+        if (w <= 0 || w > MaxPngDimension || h2 <= 0 || (h2 & 1) != 0) return null;
+        int h = h2 / 2;
+        if (h > MaxPngDimension) return null;
+        if ((long)biSize + (long)w * h * 4 > len) return null;
+
+        int rowBytes = w * 4;
+        int pixBytes = rowBytes * h;
+        byte[] px = RentBuffer(ref tsPixelBuffer, pixBytes);
+        int orAlpha = 0;
+        int srcBase = off + biSize;
+        for (int y = 0; y < h; y++)
+        {
+            int s = srcBase + (h - 1 - y) * rowBytes;
+            int d = y * rowBytes;
+            int end = s + rowBytes;
+            for (; s < end; s += 4, d += 4)
+            {
+                int a = buf[s + 3];
+                orAlpha |= a;
+                if (a == 255)
+                {
+                    px[d] = buf[s];
+                    px[d + 1] = buf[s + 1];
+                    px[d + 2] = buf[s + 2];
+                    px[d + 3] = 255;
+                }
+                else if (a == 0)
+                {
+                    px[d] = 0;
+                    px[d + 1] = 0;
+                    px[d + 2] = 0;
+                    px[d + 3] = 0;
+                }
+                else
+                {
+                    // Exact round(c * a / 255).
+                    int t = buf[s] * a + 128;
+                    px[d] = (byte)((t + (t >> 8)) >> 8);
+                    t = buf[s + 1] * a + 128;
+                    px[d + 1] = (byte)((t + (t >> 8)) >> 8);
+                    t = buf[s + 2] * a + 128;
+                    px[d + 2] = (byte)((t + (t >> 8)) >> 8);
+                    px[d + 3] = (byte)a;
+                }
+            }
+        }
+        if (orAlpha == 0) return null;
+
+        if (w == size && h == size)
+        {
+            var dst = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+            try
+            {
+                CopyToBitmap(px, w, h, dst);
+                return dst;
+            }
+            catch
+            {
+                dst.Dispose();
+                throw;
+            }
+        }
+
+        Bitmap scaled = TryWicScaleDib(px, w, h, pixBytes, size);
+        if (scaled != null) return scaled;
+
+        using (var tmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb))
+        {
+            CopyToBitmap(px, w, h, tmp);
+            return ResizeToPArgb(tmp, size);
+        }
+    }
+
+    static void CopyToBitmap(byte[] px, int w, int h, Bitmap dst)
+    {
+        int rowBytes = w * 4;
+        BitmapData bd = dst.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+        try
+        {
+            if (bd.Stride == rowBytes)
+            {
+                Marshal.Copy(px, 0, bd.Scan0, rowBytes * h);
+            }
+            else
+            {
+                for (int y = 0; y < h; y++)
+                    Marshal.Copy(px, y * rowBytes, IntPtr.Add(bd.Scan0, y * bd.Stride), rowBytes);
+            }
+        }
+        finally
+        {
+            dst.UnlockBits(bd);
+        }
+    }
+
+    static Bitmap TryWicScaleDib(byte[] px, int w, int h, int pixBytes, int size)
+    {
+        IWICImagingFactory factory = GetWicFactory();
+        if (factory == null) return null;
+
+        GCHandle pin = default(GCHandle);
+        IWICBitmapSource wicBmp = null;
+        try
+        {
+            pin = GCHandle.Alloc(px, GCHandleType.Pinned);
+            Guid pbgra = GuidWicPixelFormat32bppPBGRA;
+            if (factory.CreateBitmapFromMemory((uint)w, (uint)h, ref pbgra, (uint)(w * 4), (uint)pixBytes,
+                    pin.AddrOfPinnedObject(), out wicBmp) < 0 || wicBmp == null)
+                return null;
+            return RenderWic(factory, wicBmp, w, h, size);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            ReleaseCom(wicBmp);
+            if (pin.IsAllocated) pin.Free();
+        }
     }
 
     static Bitmap ResizeToPArgb(Image src, int size)
@@ -264,20 +772,8 @@ static class IconLoader
                     g.SmoothingMode = SmoothingMode.HighQuality;
                     g.InterpolationMode = InterpolationMode.HighQualityBicubic;
 
-                    int dw = size, dh = size, dx = 0, dy = 0;
-                    if (w > 0 && h > 0 && w != h)
-                    {
-                        if (w > h)
-                        {
-                            dh = Math.Max(1, (int)Math.Round(size * (double)h / w));
-                            dy = (size - dh) / 2;
-                        }
-                        else
-                        {
-                            dw = Math.Max(1, (int)Math.Round(size * (double)w / h));
-                            dx = (size - dw) / 2;
-                        }
-                    }
+                    int dw, dh, dx, dy;
+                    FitRect(w, h, size, out dw, out dh, out dx, out dy);
 
                     using (var attrs = new ImageAttributes())
                     {
@@ -401,27 +897,31 @@ struct DecodedThumb
     public Bitmap Bitmap;
 }
 
-// Multi-worker background decoder with generation-based cancellation and coalesced UI notifications.
+// Multi-worker background decoder: LIFO visible requests, FIFO low-priority prefetch,
+// generation-based cancellation for size changes, and coalesced UI notifications.
 sealed class ThumbLoader : IDisposable
 {
     const int MaxQueue = 320;
     readonly object gate = new object();
+    // Front = most urgent (latest visible request); back = prefetch / oldest requests.
     readonly LinkedList<string> queue = new LinkedList<string>();
-    readonly HashSet<string> queued = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<string, LinkedListNode<string>> queuedNodes = new Dictionary<string, LinkedListNode<string>>(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> inFlight = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     readonly Queue<DecodedThumb> ready = new Queue<DecodedThumb>();
     readonly Thread[] workers;
     readonly Action onReady;
+    readonly Action onWorkerExit;
     int generation;
     int targetSize;
     bool disposed;
     int notifyScheduled;
 
-    public ThumbLoader(int initialTargetSize, Action onReady)
+    public ThumbLoader(int initialTargetSize, Action onReady, Action onWorkerExit = null)
     {
         targetSize = Math.Max(16, initialTargetSize);
         this.onReady = onReady;
-        int workerCount = Math.Max(2, Math.Min(4, Environment.ProcessorCount / 2));
+        this.onWorkerExit = onWorkerExit;
+        int workerCount = Math.Max(2, Math.Min(6, Environment.ProcessorCount / 2));
         workers = new Thread[workerCount];
         for (int i = 0; i < workerCount; i++)
         {
@@ -431,25 +931,62 @@ sealed class ThumbLoader : IDisposable
                 Name = "IconThumbLoader-" + i,
                 Priority = ThreadPriority.Normal
             };
+            worker.SetApartmentState(ApartmentState.MTA);
             workers[i] = worker;
             worker.Start();
         }
     }
 
+    // High priority: visible cell. Newest request is decoded first (LIFO).
     public void Request(string file)
     {
         if (string.IsNullOrEmpty(file)) return;
         lock (gate)
         {
-            if (disposed || inFlight.Contains(file) || !queued.Add(file)) return;
-            queue.AddLast(file);
+            if (disposed || inFlight.Contains(file)) return;
+            LinkedListNode<string> node;
+            if (queuedNodes.TryGetValue(file, out node))
+            {
+                if (node != queue.First)
+                {
+                    queue.Remove(node);
+                    queue.AddFirst(node);
+                }
+                return;
+            }
+            node = queue.AddFirst(file);
+            queuedNodes[file] = node;
             while (queue.Count > MaxQueue)
             {
-                string dropped = queue.First.Value;
-                queue.RemoveFirst();
-                queued.Remove(dropped);
+                var last = queue.Last;
+                queue.RemoveLast();
+                queuedNodes.Remove(last.Value);
             }
             Monitor.Pulse(gate);
+        }
+    }
+
+    // Low priority: off-screen neighbor. Never displaces queued work.
+    public void Prefetch(string file)
+    {
+        if (string.IsNullOrEmpty(file)) return;
+        lock (gate)
+        {
+            if (disposed || inFlight.Contains(file) || queuedNodes.ContainsKey(file) || queue.Count >= MaxQueue) return;
+            var node = queue.AddLast(file);
+            queuedNodes[file] = node;
+            Monitor.Pulse(gate);
+        }
+    }
+
+    // Drops not-yet-started work only. In-flight decodes and ready bitmaps (same size) still land.
+    public void ClearPendingQueue()
+    {
+        lock (gate)
+        {
+            if (disposed) return;
+            queue.Clear();
+            queuedNodes.Clear();
         }
     }
 
@@ -461,7 +998,7 @@ sealed class ThumbLoader : IDisposable
             generation++;
             targetSize = Math.Max(16, newTargetSize);
             queue.Clear();
-            queued.Clear();
+            queuedNodes.Clear();
             inFlight.Clear();
             DisposeReadyLocked();
             Interlocked.Exchange(ref notifyScheduled, 0);
@@ -470,9 +1007,9 @@ sealed class ThumbLoader : IDisposable
 
     public void DrainReady(List<DecodedThumb> dest)
     {
-        Interlocked.Exchange(ref notifyScheduled, 0);
         lock (gate)
         {
+            Interlocked.Exchange(ref notifyScheduled, 0);
             while (ready.Count > 0)
                 dest.Add(ready.Dequeue());
         }
@@ -494,6 +1031,22 @@ sealed class ThumbLoader : IDisposable
 
     void WorkerLoop()
     {
+        try
+        {
+            WorkerLoopCore();
+        }
+        finally
+        {
+            if (onWorkerExit != null)
+            {
+                try { onWorkerExit(); }
+                catch { }
+            }
+        }
+    }
+
+    void WorkerLoopCore()
+    {
         while (true)
         {
             string file;
@@ -506,7 +1059,7 @@ sealed class ThumbLoader : IDisposable
                 if (disposed) return;
                 file = queue.First.Value;
                 queue.RemoveFirst();
-                queued.Remove(file);
+                queuedNodes.Remove(file);
                 inFlight.Add(file);
                 gen = generation;
                 size = targetSize;
@@ -546,7 +1099,7 @@ sealed class ThumbLoader : IDisposable
             disposed = true;
             generation++;
             queue.Clear();
-            queued.Clear();
+            queuedNodes.Clear();
             inFlight.Clear();
             DisposeReadyLocked();
             Monitor.PulseAll(gate);
@@ -562,11 +1115,45 @@ sealed class ThumbLoader : IDisposable
 // Draws only the visible cells, with bounded LRU caching and async thumbnail decoding.
 sealed class IconGrid : ScrollableControl
 {
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+    [DllImport("gdi32.dll")] [return: MarshalAs(UnmanagedType.Bool)] static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll")] static extern int SetBkMode(IntPtr hdc, int mode);
+    [DllImport("gdi32.dll")] static extern int SetTextColor(IntPtr hdc, int color);
+    [DllImport("gdi32.dll")] static extern int SaveDC(IntPtr hdc);
+    [DllImport("gdi32.dll")] [return: MarshalAs(UnmanagedType.Bool)] static extern bool RestoreDC(IntPtr hdc, int savedDc);
+    [DllImport("gdi32.dll")] static extern int IntersectClipRect(IntPtr hdc, int left, int top, int right, int bottom);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int DrawTextExW(IntPtr hdc, string text, int length, ref TextRect rect, int format, ref DrawTextParams p);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct TextRect { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct DrawTextParams
+    {
+        public int cbSize;
+        public int iTabLength;
+        public int iLeftMargin;
+        public int iRightMargin;
+        public int uiLengthDrawn;
+    }
+
+    struct TextDrawJob
+    {
+        public string Text;
+        public int Left, Top, Right, Bottom;
+    }
+
+    const int TRANSPARENT = 1;
+    // DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX: same as the old TextRenderer flags.
+    const int LabelFormat = 0x00000001 | 0x00000010 | 0x00008000 | 0x00000800;
+    static readonly int DrawTextParamsSize = Marshal.SizeOf(typeof(DrawTextParams));
+
     public List<Item> Items = new List<Item>();
     public string EmptyMessage = "No icons match your search";
     public event Action<Item> Chosen;
     public event Action SelectionChanged;
-    public event Action ThumbsUpdated;
+    public event Action<HashSet<string>> ThumbsUpdated;
     public event Action<int> ZoomRequested;
 
     static readonly int[] ZoomIconSizes = { 40, 56, 76 };
@@ -582,12 +1169,14 @@ sealed class IconGrid : ScrollableControl
     readonly HashSet<string> updatedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     readonly System.Windows.Forms.Timer repaintTimer = new System.Windows.Forms.Timer();
     readonly ToolTip tip = new ToolTip();
+    readonly List<TextDrawJob> pendingLabels = new List<TextDrawJob>(64);
 
     float scale;
     int zoomLevel = 1; // 0 = S, 1 = M (default), 2 = L
     int selected = -1;
     int hover = -1;
     int lastTipIndex = -1;
+    bool pendingBurst;
 
     SolidBrush cardBrush;
     SolidBrush hoverBrush;
@@ -595,6 +1184,8 @@ sealed class IconGrid : ScrollableControl
     Pen accentPen;
     Pen unfocusedAccentPen;
     Bitmap placeholderBmp;
+    IntPtr cachedHFont = IntPtr.Zero;
+    int labelMargin;
 
     public IconGrid(Theme t, float s)
     {
@@ -609,15 +1200,21 @@ sealed class IconGrid : ScrollableControl
         tip.ReshowDelay = 200;
         tip.AutoPopDelay = 4000;
 
-        repaintTimer.Interval = 22;
+        // First batch is drained immediately; the timer is a 16 ms cooldown that coalesces bursts.
+        repaintTimer.Interval = 16;
         repaintTimer.Tick += (sender, args) =>
         {
             repaintTimer.Stop();
-            OnThumbsReady();
+            if (pendingBurst)
+            {
+                pendingBurst = false;
+                if (OnThumbsReady())
+                    repaintTimer.Start();
+            }
         };
 
         RebuildGdiResources();
-        loader = new ThumbLoader(IconPx, NotifyThumbsReady);
+        loader = new ThumbLoader(IconPx, NotifyThumbsReady, IconLoader.ReleaseThreadResources);
     }
 
     int Px(int v) { return Math.Max(1, (int)Math.Round(v * scale)); }
@@ -640,6 +1237,33 @@ sealed class IconGrid : ScrollableControl
         accentPen = new Pen(theme.Accent, Math.Max(2f, 2f * scale));
         unfocusedAccentPen = new Pen(theme.Border, Math.Max(1f, scale));
         RebuildPlaceholder();
+        RebuildHFont();
+    }
+
+    void RebuildHFont()
+    {
+        ReleaseHFont();
+        var f = Font;
+        if (f == null) return;
+        cachedHFont = f.ToHfont();
+        // Matches TextRenderer's default glyph-overhang padding (1/6 of the font height per side).
+        labelMargin = (int)Math.Ceiling(f.Height / 6f);
+    }
+
+    void ReleaseHFont()
+    {
+        if (cachedHFont != IntPtr.Zero)
+        {
+            DeleteObject(cachedHFont);
+            cachedHFont = IntPtr.Zero;
+        }
+    }
+
+    protected override void OnFontChanged(EventArgs e)
+    {
+        base.OnFontChanged(e);
+        RebuildHFont();
+        Invalidate();
     }
 
     void RebuildPlaceholder()
@@ -674,6 +1298,7 @@ sealed class IconGrid : ScrollableControl
         if (accentPen != null) { accentPen.Dispose(); accentPen = null; }
         if (unfocusedAccentPen != null) { unfocusedAccentPen.Dispose(); unfocusedAccentPen = null; }
         if (placeholderBmp != null) { placeholderBmp.Dispose(); placeholderBmp = null; }
+        ReleaseHFont();
     }
 
     public void SetScale(float newScale)
@@ -681,6 +1306,7 @@ sealed class IconGrid : ScrollableControl
         if (Math.Abs(scale - newScale) < 0.01f) return;
         scale = newScale;
         repaintTimer.Stop();
+        pendingBurst = false;
         RebuildGdiResources();
         cache.Clear();
         loader.Reset(IconPx);
@@ -698,6 +1324,7 @@ sealed class IconGrid : ScrollableControl
         lastTipIndex = -1;
         tip.SetToolTip(this, string.Empty);
         repaintTimer.Stop();
+        pendingBurst = false;
         RebuildPlaceholder();
         cache.Clear();
         loader.Reset(IconPx);
@@ -712,6 +1339,7 @@ sealed class IconGrid : ScrollableControl
     public void CancelLoading()
     {
         repaintTimer.Stop();
+        pendingBurst = false;
         loader.Reset(IconPx);
     }
 
@@ -734,8 +1362,12 @@ sealed class IconGrid : ScrollableControl
         tip.SetToolTip(this, string.Empty);
         AutoScrollPosition = new Point(0, 0);
         repaintTimer.Stop();
-        loader.Reset(IconPx);
+        pendingBurst = false;
+        // Same icon size: keep in-flight/ready decodes so they still land in the cache.
+        loader.ClearPendingQueue();
         Layout_();
+        // Drain anything already decoded now, so no result is stranded behind the notify flag.
+        OnThumbsReady();
         Invalidate();
         Changed();
     }
@@ -773,15 +1405,22 @@ sealed class IconGrid : ScrollableControl
             return;
         }
         if (!repaintTimer.Enabled)
-            repaintTimer.Start();
+        {
+            if (OnThumbsReady())
+                repaintTimer.Start();
+        }
+        else
+        {
+            pendingBurst = true;
+        }
     }
 
-    void OnThumbsReady()
+    bool OnThumbsReady()
     {
-        if (IsDisposed) return;
+        if (IsDisposed) return false;
         drainBuffer.Clear();
         loader.DrainReady(drainBuffer);
-        if (drainBuffer.Count == 0) return;
+        if (drainBuffer.Count == 0) return false;
 
         updatedFiles.Clear();
         for (int i = 0; i < drainBuffer.Count; i++)
@@ -802,16 +1441,26 @@ sealed class IconGrid : ScrollableControl
             int lastRow = Math.Max(firstRow, (scrollY + ClientSize.Height - pad) / cell + 1);
             int first = Math.Min(Items.Count, firstRow * cols);
             int last = Math.Min(Items.Count, (lastRow + 1) * cols);
+            int inflate = Px(3);
+            var client = ClientRectangle;
+            Rectangle dirty = Rectangle.Empty;
 
             for (int i = first; i < last; i++)
             {
-                if (updatedFiles.Contains(Items[i].File))
-                    InvalidateCell(i);
+                if (!updatedFiles.Contains(Items[i].File)) continue;
+                var r = CellRect(i);
+                r.Inflate(inflate, inflate);
+                r.Intersect(client);
+                if (r.Width <= 0 || r.Height <= 0) continue;
+                dirty = dirty.IsEmpty ? r : Rectangle.Union(dirty, r);
             }
+            if (!dirty.IsEmpty)
+                Invalidate(dirty);
         }
-        updatedFiles.Clear();
 
-        if (ThumbsUpdated != null) ThumbsUpdated();
+        if (ThumbsUpdated != null) ThumbsUpdated(updatedFiles);
+        updatedFiles.Clear();
+        return true;
     }
 
     Rectangle CellRect(int i)
@@ -879,7 +1528,11 @@ sealed class IconGrid : ScrollableControl
         int textTop = Px(ZoomTextTops[zoomLevel]);
         int textHeight = Px(ZoomTextHeights[zoomLevel]);
         int textPad = Px(3);
+        var clip = e.ClipRectangle;
 
+        // Pass 1 (GDI+): cards, icons and placeholders. Labels are collected for one batched GDI pass.
+        pendingLabels.Clear();
+        g.InterpolationMode = InterpolationMode.NearestNeighbor;
         for (int i = first; i < last; i++)
         {
             int col = i % cols;
@@ -889,7 +1542,7 @@ sealed class IconGrid : ScrollableControl
                 pad + row * cell + inset + scrollOffset,
                 cellInner,
                 cellInner);
-            if (!r.IntersectsWith(e.ClipRectangle)) continue;
+            if (!r.IntersectsWith(clip)) continue;
 
             if (i == selected || i == hover)
             {
@@ -911,10 +1564,7 @@ sealed class IconGrid : ScrollableControl
             if (cache.TryGet(item.File, out img))
             {
                 if (img != null)
-                {
-                    g.InterpolationMode = InterpolationMode.NearestNeighbor;
                     g.DrawImageUnscaled(img, iconX, iconY);
-                }
             }
             else
             {
@@ -923,10 +1573,93 @@ sealed class IconGrid : ScrollableControl
                 loader.Request(item.File);
             }
 
-            TextRenderer.DrawText(g, item.Name, Font,
-                new Rectangle(r.X + textPad, r.Y + textTop, r.Width - textPad * 2, textHeight),
-                theme.Text,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            int textY = r.Y + textTop;
+            if (textY < clip.Bottom && textY + textHeight > clip.Top && !string.IsNullOrEmpty(item.Name))
+            {
+                pendingLabels.Add(new TextDrawJob
+                {
+                    Text = item.Name,
+                    Left = r.X + textPad,
+                    Top = textY,
+                    Right = r.Right - textPad,
+                    Bottom = textY + textHeight
+                });
+            }
+        }
+
+        PrefetchNeighborRows(cols, cell, pad, scrollY);
+
+        // Pass 2 (GDI): all labels with one HDC and one font selection.
+        if (pendingLabels.Count > 0)
+            DrawPendingLabels(g, clip);
+    }
+
+    // Queues low-priority decodes for 2 rows below and 1 row above the viewport.
+    void PrefetchNeighborRows(int cols, int cell, int pad, int scrollY)
+    {
+        int viewH = ClientSize.Height;
+        if (viewH <= 0) return;
+        int totalRows = (Items.Count + cols - 1) / cols;
+        int visFirst = Math.Max(0, (scrollY - pad) / cell);
+        int visLast = Math.Max(visFirst, (scrollY + viewH - 1 - pad) / cell);
+        PrefetchRow(visLast + 1, cols, totalRows);
+        PrefetchRow(visLast + 2, cols, totalRows);
+        PrefetchRow(visFirst - 1, cols, totalRows);
+    }
+
+    void PrefetchRow(int row, int cols, int totalRows)
+    {
+        if (row < 0 || row >= totalRows) return;
+        int start = row * cols;
+        int end = Math.Min(Items.Count, start + cols);
+        for (int i = start; i < end; i++)
+        {
+            string file = Items[i].File;
+            Bitmap unused;
+            if (!cache.TryGet(file, out unused))
+                loader.Prefetch(file);
+        }
+    }
+
+    void DrawPendingLabels(Graphics g, Rectangle clip)
+    {
+        IntPtr hdc = g.GetHdc();
+        try
+        {
+            int savedDc = SaveDC(hdc);
+            IntPtr oldFont = IntPtr.Zero;
+            try
+            {
+                IntersectClipRect(hdc, clip.Left, clip.Top, clip.Right, clip.Bottom);
+                if (cachedHFont != IntPtr.Zero)
+                    oldFont = SelectObject(hdc, cachedHFont);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, ColorTranslator.ToWin32(theme.Text));
+                var dtp = new DrawTextParams
+                {
+                    cbSize = DrawTextParamsSize,
+                    iLeftMargin = labelMargin,
+                    iRightMargin = labelMargin
+                };
+                for (int i = 0; i < pendingLabels.Count; i++)
+                {
+                    var job = pendingLabels[i];
+                    var rc = new TextRect { Left = job.Left, Top = job.Top, Right = job.Right, Bottom = job.Bottom };
+                    DrawTextExW(hdc, job.Text, job.Text.Length, ref rc, LabelFormat, ref dtp);
+                }
+            }
+            finally
+            {
+                if (savedDc != 0)
+                    RestoreDC(hdc, savedDc);
+                else if (oldFont != IntPtr.Zero)
+                    SelectObject(hdc, oldFont);
+            }
+        }
+        finally
+        {
+            g.ReleaseHdc(hdc);
+            pendingLabels.Clear();
         }
     }
 
@@ -975,7 +1708,9 @@ sealed class IconGrid : ScrollableControl
         if (nextY != currentY)
         {
             AutoScrollPosition = new Point(0, nextY);
-            hover = HitTest(e.Location);
+            int h = ClientRectangle.Contains(e.Location) ? HitTest(e.Location) : -1;
+            if (h != hover)
+                UpdateHoverTooltip(h);
             Invalidate();
         }
     }
@@ -997,24 +1732,27 @@ sealed class IconGrid : ScrollableControl
     {
         int h = HitTest(e.Location);
         if (h != hover)
-        {
-            int prev = hover;
-            hover = h;
-            InvalidateCell(prev);
-            InvalidateCell(hover);
-            if (hover >= 0 && hover != lastTipIndex)
-            {
-                lastTipIndex = hover;
-                var it = Items[hover];
-                tip.SetToolTip(this, it.Name + "\r\n" + it.Category);
-            }
-            else if (hover < 0)
-            {
-                lastTipIndex = -1;
-                tip.SetToolTip(this, string.Empty);
-            }
-        }
+            UpdateHoverTooltip(h);
         base.OnMouseMove(e);
+    }
+
+    void UpdateHoverTooltip(int newHover)
+    {
+        int prev = hover;
+        hover = newHover;
+        InvalidateCell(prev);
+        InvalidateCell(hover);
+        if (hover >= 0 && hover != lastTipIndex)
+        {
+            lastTipIndex = hover;
+            var it = Items[hover];
+            tip.SetToolTip(this, it.Name + "\r\n" + it.Category);
+        }
+        else if (hover < 0)
+        {
+            lastTipIndex = -1;
+            tip.SetToolTip(this, string.Empty);
+        }
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -1148,15 +1886,14 @@ sealed class IconGrid : ScrollableControl
     }
 }
 
-// Double-buffered category sidebar with hover tracking.
+// Category sidebar with hover tracking.
 sealed class CategoryListBox : ListBox
 {
     public int HoverIndex = -1;
 
     public CategoryListBox()
     {
-        DoubleBuffered = true;
-        SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.ResizeRedraw, true);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -1238,6 +1975,8 @@ class PickerForm : Form
 
     const int WM_DPICHANGED = 0x02E0;
     const string RecentName = "Recently used";
+    internal const int MaxRecentEntries = 36;
+    internal const int MaxRecentLinesToScan = 256;
     static readonly char[] SearchSep = { ' ' };
     static readonly char[] InvalidRecentChars = { '\r', '\n', '\0' };
     static readonly string[] FolderColors = { "Plain colors", "Yellow", "Orange", "Red", "Pink", "Purple", "Blue", "Teal", "Green", "Brown", "Gray", "White", "Black" };
@@ -1246,6 +1985,7 @@ class PickerForm : Form
 
     readonly Theme theme = Theme.Current();
     readonly string pack, target;
+    readonly string recentMutexName;
     readonly Action<string, int> apply;
     readonly List<Item> all = new List<Item>(3200);
     readonly Dictionary<string, List<Item>> categories = new Dictionary<string, List<Item>>();
@@ -1260,6 +2000,8 @@ class PickerForm : Form
     readonly SolidBrush sbCardBrush;
     readonly SolidBrush sbPanelBrush;
     readonly SolidBrush sbAccentBrush;
+    readonly Pen borderPen;
+    readonly Pen accentBorderPen;
 
     readonly Panel topPanel = new Panel();
     readonly Panel searchBoxWrap = new Panel();
@@ -1299,21 +2041,21 @@ class PickerForm : Form
         this.target = target;
         this.apply = apply;
         scale = ReadInitialScale();
+        recentMutexName = @"Local\WinIconPack_Recent_" + PackHash(pack);
 
         string targetLabel = Directory.Exists(target)
             ? Path.GetFileName(target.TrimEnd('\\'))
             : Path.GetFileNameWithoutExtension(target);
         Text = "Change icon \u2013 " + (string.IsNullOrEmpty(targetLabel) ? target : targetLabel);
 
-        uiFont = new Font("Segoe UI", 9f);
-        searchFont = new Font("Segoe UI", 10.5f);
-        countFont = new Font("Segoe UI", 8.25f);
         sbHoverBrush = new SolidBrush(theme.Hover);
         sbCardBrush = new SolidBrush(theme.Card);
         sbPanelBrush = new SolidBrush(theme.Panel);
         sbAccentBrush = new SolidBrush(theme.Accent);
+        borderPen = new Pen(theme.Border, 1f);
+        accentBorderPen = new Pen(theme.Accent, 1f);
 
-        Font = uiFont;
+        RebuildFonts(scale);
         BackColor = theme.Back;
         ForeColor = theme.Text;
         ClientSize = new Size(Px(880), Px(590));
@@ -1332,14 +2074,19 @@ class PickerForm : Form
         }
         catch { }
 
-        filterTimer.Interval = 90;
+        filterTimer.Interval = 45;
         filterTimer.Tick += (s, e) => { filterTimer.Stop(); filterPending = false; Filter(); };
 
         grid = new IconGrid(theme, scale) { Dock = DockStyle.Fill, Font = uiFont, TabIndex = 2 };
         preview = new PreviewBox(grid.GetCachedThumb);
         grid.Chosen += i => Use(i.File, 0, true);
         grid.SelectionChanged += UpdateSelectionUi;
-        grid.ThumbsUpdated += () => { if (preview.Visible) preview.Invalidate(); };
+        grid.ThumbsUpdated += updated =>
+        {
+            if (!preview.Visible) return;
+            var sel = grid.Selected;
+            if (sel != null && updated.Contains(sel.File)) preview.Invalidate();
+        };
         grid.ZoomRequested += delta => SetZoomLevel(grid.ZoomLevel + delta);
 
         uiTip.InitialDelay = 400;
@@ -1355,8 +2102,7 @@ class PickerForm : Form
         searchBoxWrap.Paint += (s, e) =>
         {
             var r = new Rectangle(0, 0, searchBoxWrap.Width - 1, searchBoxWrap.Height - 1);
-            using (var pen = new Pen(search.Focused ? theme.Accent : theme.Border, 1f))
-                e.Graphics.DrawRectangle(pen, r);
+            e.Graphics.DrawRectangle(search.Focused ? accentBorderPen : borderPen, r);
         };
 
         search.BorderStyle = BorderStyle.None;
@@ -1467,11 +2213,7 @@ class PickerForm : Form
         // Bottom footer bar with preview, status, and action buttons.
         bottomPanel.Dock = DockStyle.Bottom;
         bottomPanel.BackColor = theme.Panel;
-        bottomPanel.Paint += (s, e) =>
-        {
-            using (var pen = new Pen(theme.Border, 1f))
-                e.Graphics.DrawLine(pen, 0, 0, bottomPanel.Width, 0);
-        };
+        bottomPanel.Paint += (s, e) => e.Graphics.DrawLine(borderPen, 0, 0, bottomPanel.Width, 0);
 
         preview.Dock = DockStyle.Left;
         preview.BackColor = theme.Panel;
@@ -1769,7 +2511,7 @@ class PickerForm : Form
 
     void StartBackgroundScan(string alreadyScannedCategory)
     {
-        var worker = new Thread(() =>
+        ThreadPool.QueueUserWorkItem(_ =>
         {
             var results = new List<KeyValuePair<string, List<Item>>>(32);
             var folders = Path.Combine(pack, "1 Win11 Folders");
@@ -1814,12 +2556,7 @@ class PickerForm : Form
             try { BeginInvoke((Action)ApplyBackgroundScanResults); }
             catch (ObjectDisposedException) { }
             catch (InvalidOperationException) { }
-        })
-        {
-            IsBackground = true,
-            Name = "IconPackScanner"
-        };
-        worker.Start();
+        });
     }
 
     void ApplyBackgroundScanResults()
@@ -1838,13 +2575,10 @@ class PickerForm : Form
         {
             var kv = results[i];
             if (!categories.ContainsKey(kv.Key))
-            {
                 categories[kv.Key] = kv.Value;
-                all.AddRange(kv.Value);
-            }
         }
 
-        // Rebuild sidebar in canonical order while preserving the active selection.
+        // Rebuild sidebar and master search list in canonical order while preserving the active selection.
         string currentCat = sidebar.SelectedItem as string;
         var ordered = new List<string>(categories.Count);
         ordered.Add(RecentName);
@@ -1858,6 +2592,14 @@ class PickerForm : Form
             string cat = results[i].Key;
             if (!cat.StartsWith("Folders: ", StringComparison.Ordinal) && categories.ContainsKey(cat))
                 ordered.Add(cat);
+        }
+
+        all.Clear();
+        for (int i = 0; i < ordered.Count; i++)
+        {
+            string cat = ordered[i];
+            if (string.Equals(cat, RecentName, StringComparison.Ordinal)) continue;
+            all.AddRange(categories[cat]);
         }
 
         updatingSidebar = true;
@@ -1887,28 +2629,41 @@ class PickerForm : Form
 
     void LoadRecent(List<Item> recent)
     {
+        recent.AddRange(ReadRecentFile(RecentFile));
+    }
+
+    internal static List<Item> ReadRecentFile(string recentFilePath)
+    {
+        var recent = new List<Item>();
+        if (string.IsNullOrEmpty(recentFilePath)) return recent;
         try
         {
-            if (!File.Exists(RecentFile)) return;
+            if (!File.Exists(recentFilePath)) return recent;
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var lines = File.ReadAllLines(RecentFile);
-            for (int i = 0; i < lines.Length; i++)
+            using (var reader = new StreamReader(recentFilePath, Encoding.UTF8, true))
             {
-                string f = lines[i].Trim();
-                if (f.Length == 0 || f.IndexOfAny(InvalidRecentChars) >= 0 || !seen.Add(f) || IsNetwork(f) || !File.Exists(f)) continue;
-                string name = Path.GetFileNameWithoutExtension(f);
-                recent.Add(new Item
+                int scanned = 0;
+                string line;
+                while (recent.Count < MaxRecentEntries && scanned < MaxRecentLinesToScan && (line = reader.ReadLine()) != null)
                 {
-                    Name = name,
-                    File = f,
-                    Category = RecentName,
-                    SearchKey = (name + " " + RecentName).ToLowerInvariant(),
-                    IsExtraColorFolder = false
-                });
+                    scanned++;
+                    string f = line.Trim();
+                    if (f.Length == 0 || f.IndexOfAny(InvalidRecentChars) >= 0 || !seen.Add(f) || IsNetwork(f) || !File.Exists(f)) continue;
+                    string name = Path.GetFileNameWithoutExtension(f);
+                    recent.Add(new Item
+                    {
+                        Name = name,
+                        File = f,
+                        Category = RecentName,
+                        SearchKey = (name + " " + RecentName).ToLowerInvariant(),
+                        IsExtraColorFolder = false
+                    });
+                }
             }
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+        return recent;
     }
 
     // An offline server would stall every later launch.
@@ -1984,32 +2739,113 @@ class PickerForm : Form
             return;
         }
 
-        var words = rawQuery.ToLowerInvariant().Split(SearchSep, StringSplitOptions.RemoveEmptyEntries);
-        bool hasColor = false;
+        var matches = FilterItems(all, colorWords, rawQuery);
+        grid.Show(matches, "No icons match \"" + rawQuery + "\" \u2014 press Esc to clear");
+    }
+
+    internal static List<Item> FilterItems(List<Item> allItems, HashSet<string> colorWords, string rawQuery)
+    {
+        if (allItems == null || allItems.Count == 0 || string.IsNullOrEmpty(rawQuery))
+            return new List<Item>();
+
+        string trimmed = rawQuery.Trim();
+        if (trimmed.Length == 0)
+            return new List<Item>();
+
+        var words = trimmed.ToLowerInvariant().Split(SearchSep, StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length == 0)
+            return new List<Item>();
+
         for (int w = 0; w < words.Length; w++)
         {
-            if (colorWords.Contains(words[w])) { hasColor = true; break; }
+            if (words[w] == "grey") words[w] = "gray";
         }
 
-        var matches = new List<Item>(64);
-        for (int i = 0; i < all.Count; i++)
+        bool hasColor = false;
+        if (colorWords != null && colorWords.Count > 0)
         {
-            var item = all[i];
+            for (int w = 0; w < words.Length && !hasColor; w++)
+            {
+                string word = words[w];
+                if (colorWords.Contains(word))
+                {
+                    hasColor = true;
+                    break;
+                }
+                if (word.Length >= 3)
+                {
+                    foreach (string c in colorWords)
+                    {
+                        if (c != null && c.StartsWith(word, StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasColor = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        string normalizedQuery = words.Length == 1 ? words[0] : string.Join(" ", words);
+        string firstWord = words[0];
+
+        var tier0 = new List<Item>();
+        var tier1 = new List<Item>();
+        var tier2 = new List<Item>();
+        var tier3 = new List<Item>();
+
+        for (int i = 0; i < allItems.Count; i++)
+        {
+            var item = allItems[i];
+            if (item == null) continue;
             if (!hasColor && item.IsExtraColorFolder) continue;
 
+            string key = item.SearchKey ?? ((item.Name ?? string.Empty) + " " + (item.Category ?? string.Empty)).ToLowerInvariant();
             bool ok = true;
             for (int w = 0; w < words.Length; w++)
             {
-                if (item.SearchKey.IndexOf(words[w], StringComparison.Ordinal) < 0)
+                if (key.IndexOf(words[w], StringComparison.Ordinal) < 0)
                 {
                     ok = false;
                     break;
                 }
             }
-            if (ok) matches.Add(item);
+            if (!ok) continue;
+
+            string name = item.Name ?? string.Empty;
+            if (string.Equals(name, normalizedQuery, StringComparison.OrdinalIgnoreCase))
+                tier0.Add(item);
+            else if (name.StartsWith(normalizedQuery, StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith(firstWord, StringComparison.OrdinalIgnoreCase))
+                tier1.Add(item);
+            else if (HasWordPrefix(name, firstWord))
+                tier2.Add(item);
+            else
+                tier3.Add(item);
         }
 
-        grid.Show(matches, "No icons match \"" + rawQuery + "\" \u2014 press Esc to clear");
+        var result = new List<Item>(tier0.Count + tier1.Count + tier2.Count + tier3.Count);
+        result.AddRange(tier0);
+        result.AddRange(tier1);
+        result.AddRange(tier2);
+        result.AddRange(tier3);
+        return result;
+    }
+
+    static bool HasWordPrefix(string text, string prefix)
+    {
+        if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(prefix)) return false;
+        int maxStart = text.Length - prefix.Length;
+        for (int i = 1; i <= maxStart; i++)
+        {
+            char prev = text[i - 1];
+            if (prev == ' ' || prev == '-' || prev == '_')
+            {
+                if (string.Compare(text, i, prefix, 0, prefix.Length, StringComparison.OrdinalIgnoreCase) == 0)
+                    return true;
+            }
+        }
+        return false;
     }
 
     void DrawCategory(object sender, DrawItemEventArgs e)
@@ -2068,22 +2904,17 @@ class PickerForm : Form
         string normalized = path ?? string.Empty;
         try { normalized = Path.GetFullPath(normalized).TrimEnd('\\', '/').ToLowerInvariant(); }
         catch { normalized = normalized.ToLowerInvariant(); }
-        using (var sha = SHA256.Create())
-        {
-            byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(normalized));
-            var sb = new StringBuilder(16);
-            for (int i = 0; i < 8; i++)
-                sb.Append(hash[i].ToString("x2"));
-            return sb.ToString();
-        }
+        ulong h = 14695981039346656037UL;
+        for (int i = 0; i < normalized.Length; i++)
+            h = (h ^ normalized[i]) * 1099511628211UL;
+        return h.ToString("x16");
     }
 
     void WithRecentMutex(Action action)
     {
-        string name = @"Local\WinIconPack_Recent_" + PackHash(pack);
         try
         {
-            using (var mutex = new Mutex(false, name))
+            using (var mutex = new Mutex(false, recentMutexName))
             {
                 bool acquired = false;
                 try
@@ -2118,21 +2949,26 @@ class PickerForm : Form
             string temp = RecentFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                var entries = new List<string>(36);
+                var entries = new List<string>(MaxRecentEntries);
                 entries.Add(file);
                 if (File.Exists(RecentFile))
                 {
-                    var old = File.ReadAllLines(RecentFile);
-                    for (int i = 0; i < old.Length && entries.Count < 36; i++)
+                    using (var reader = new StreamReader(RecentFile, Encoding.UTF8, true))
                     {
-                        string line = old[i].Trim();
-                        if (line.Length == 0 || line.IndexOfAny(InvalidRecentChars) >= 0) continue;
-                        bool dup = false;
-                        for (int j = 0; j < entries.Count; j++)
+                        int scanned = 0;
+                        string raw;
+                        while (entries.Count < MaxRecentEntries && scanned < MaxRecentLinesToScan && (raw = reader.ReadLine()) != null)
                         {
-                            if (string.Equals(entries[j], line, StringComparison.OrdinalIgnoreCase)) { dup = true; break; }
+                            scanned++;
+                            string line = raw.Trim();
+                            if (line.Length == 0 || line.IndexOfAny(InvalidRecentChars) >= 0) continue;
+                            bool dup = false;
+                            for (int j = 0; j < entries.Count; j++)
+                            {
+                                if (string.Equals(entries[j], line, StringComparison.OrdinalIgnoreCase)) { dup = true; break; }
+                            }
+                            if (!dup) entries.Add(line);
                         }
-                        if (!dup) entries.Add(line);
                     }
                 }
 
@@ -2167,10 +3003,50 @@ class PickerForm : Form
         catch { }
     }
 
-    void ApplyDpi(float newScale)
+    void RebuildFonts(float targetScale)
     {
-        if (Math.Abs(scale - newScale) < 0.01f) return;
+        float clamped = targetScale > 0.25f ? targetScale : 1f;
+        Font newUi = null;
+        Font newSearch = null;
+        Font newCount = null;
+        try
+        {
+            newUi = new Font("Segoe UI", 12f * clamped, GraphicsUnit.Pixel);
+            newSearch = new Font("Segoe UI", 14f * clamped, GraphicsUnit.Pixel);
+            newCount = new Font("Segoe UI", 11f * clamped, GraphicsUnit.Pixel);
+        }
+        catch
+        {
+            if (newUi != null) newUi.Dispose();
+            if (newSearch != null) newSearch.Dispose();
+            if (newCount != null) newCount.Dispose();
+            throw;
+        }
+
+        Font oldUi = uiFont;
+        Font oldSearch = searchFont;
+        Font oldCount = countFont;
+
+        uiFont = newUi;
+        searchFont = newSearch;
+        countFont = newCount;
+
+        Font = newUi;
+        if (grid != null) grid.Font = newUi;
+        search.Font = newSearch;
+        sidebar.Font = newUi;
+        recentMenu.Font = newUi;
+
+        if (oldUi != null) oldUi.Dispose();
+        if (oldSearch != null) oldSearch.Dispose();
+        if (oldCount != null) oldCount.Dispose();
+    }
+
+    internal void ApplyDpi(float newScale)
+    {
+        if (newScale <= 0f || Math.Abs(scale - newScale) < 0.01f) return;
         scale = newScale;
+        RebuildFonts(scale);
         MinimumSize = new Size(Px(620), Px(420));
         ApplyLayoutMetrics();
         grid.SetScale(scale);
@@ -2290,7 +3166,7 @@ class PickerForm : Form
         if (key == Keys.Enter && !(ActiveControl is Button))
         {
             FlushPendingFilter();
-            var i = grid.Selected ?? (search.Text.Length > 0 ? grid.Items.FirstOrDefault() : null);
+            var i = grid.Selected ?? (search.Text.Length > 0 && grid.Items.Count > 0 ? grid.Items[0] : null);
             if (i != null) Use(i.File, 0, true);
             return true;
         }
@@ -2311,6 +3187,10 @@ class PickerForm : Form
             scanCancelled = true;
             filterTimer.Stop();
             filterTimer.Dispose();
+        }
+        base.Dispose(disposing);
+        if (disposing)
+        {
             uiTip.Dispose();
             recentMenu.Dispose();
             if (ownedIcon != null) { ownedIcon.Dispose(); ownedIcon = null; }
@@ -2321,7 +3201,8 @@ class PickerForm : Form
             if (sbCardBrush != null) sbCardBrush.Dispose();
             if (sbPanelBrush != null) sbPanelBrush.Dispose();
             if (sbAccentBrush != null) sbAccentBrush.Dispose();
+            if (borderPen != null) borderPen.Dispose();
+            if (accentBorderPen != null) accentBorderPen.Dispose();
         }
-        base.Dispose(disposing);
     }
 }

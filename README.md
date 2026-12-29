@@ -31,8 +31,10 @@ cd windows-icon-pack
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Output "$HOME\Documents\Icon Pack"
 ```
 
-The finished pack takes about 250 MB. Choose its final place now: moving or renaming the folder later breaks the
+The finished pack takes about 280 MB. Choose its final place now: moving or renaming the folder later breaks the
 menu and any icons you already applied.
+
+Pass `-NoLibraries` to skip `Libraries\*.dll` and shrink the pack to about 165 MB if you only use the Change icon window.
 
 ## Add the right-click menu
 
